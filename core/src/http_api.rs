@@ -429,7 +429,11 @@ impl ApiService {
                 let secret = match id {
                     Some(id) => config.keys.iter().find(|key| key.id == id)
                         .context("API Key 不存在")?.secret.as_ref(),
-                    None => config.keys.iter().rev().find_map(|key| key.secret.as_ref()),
+                    None => config.keys.iter().rev().find_map(|key| {
+                        (!matches!(key.scope, KeyScope::TenantService))
+                            .then_some(key.secret.as_ref())
+                            .flatten()
+                    }),
                 }.context("请先创建 API Key")?;
                 Ok(json!({"key":secret}))
             }

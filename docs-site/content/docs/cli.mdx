@@ -248,6 +248,6 @@ Windows 使用独立控制台 `sag.exe`。应用安装包附带该文件，默�
 
 ### API Key 文件夹范围
 
-创建时可多次传入 `--path` 指定已接入的完整目录路径，例如 `sag api key create --name "项目 A" --path "/data/project-a" --path "/data/shared"`。省略路径或显式 `--all` 时仍为全部知识库，旧 Key 与原 MCP 配置升级后保持兼容。
+创建时可多次传入 `--path` 指定已接入的完整目录路径，例如 `sag api key create --name "项目 A" --path "/data/project-a" --path "/data/shared"`；也可传入 `--tenant-service` 创建多组织/多用户后端服务密钥。省略路径或显式 `--all` 时仍为全部知识库，旧 Key 与原 MCP 配置升级后保持兼容。
 
-用 `sag api key set-scope KEY_ID --path "/data/project-a"` 修改范围，或 `sag api key set-scope KEY_ID --all` 恢复全库；必须明确指定其中一种。创建、修改范围及列表均支持 `--json`，列表展示范围但不输出完整 Key。修改立即生效并取消该 Key 的在途和排队请求。为项目导出配置时使用 `sag api mcp config --key-id KEY_ID`。详见 [按项目限制文件夹](/zh/docs/api-guide#按项目限制文件夹)。
+用 `sag api key set-scope KEY_ID --path "/data/project-a"` 修改范围、`sag api key set-scope KEY_ID --all` 恢复全库，或 `sag api key set-scope KEY_ID --tenant-service` 切换为多租户服务密钥；必须明确指定其中一种。创建、修改范围及列表均支持 `--json`，列表展示范围但不输出完整 Key。修改立即生效并取消该 Key 的在途和排队请求。为项目导出配置时使用 `sag api mcp config --key-id KEY_ID`（省略 `--key-id` 时自动跳过多租户服务密钥）。详见 [按项目限制文件夹](/zh/docs/api-guide#按项目限制文件夹) 与 [多组织与多用户后端接入](/zh/docs/api-guide#多组织与多用户后端接入)。

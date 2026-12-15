@@ -387,6 +387,7 @@ HTTP MCP `search`（fast/deep）及 `/v1/search` 支持 `exclude` 数组：`{"qu
 | --- | --- | --- |
 | `400` | `invalid_request` | 缺少或非法的 `X-SAG-Org-Id` / `X-SAG-User-Id` / `X-SAG-Grants`，或请求体格式错误 |
 | `401` | `unauthorized` | API Key 无效/已撤销，或 JWT 签名错误/已过期 |
+| `403` | `tenant_key_required` | 使用普通全库/目录 Key 调用多租户专属接口（需使用 `--tenant-service` 密钥） |
 | `403` | `path_not_allowed` | 缺少目标路径的 `read` / `write` 权限，或路径越界 |
 | `403` | `scope_unavailable` | 当前用户尚无已建立索引的授权目录 |
 | `404` | `not_found` / `conversation_not_found` | 目录、文件或会话不存在（或属于其他组织/用户） |

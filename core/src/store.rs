@@ -4069,7 +4069,9 @@ impl Store {
     }
     pub fn clear_conversations(&self) -> Result<()> {
         let connection = self.connection();
-        connection.execute_batch("PRAGMA secure_delete=ON; DELETE FROM conversations;")?;
+        connection.execute_batch(
+            "PRAGMA secure_delete=ON; DELETE FROM conversations WHERE org_id='' AND user_id='';",
+        )?;
         sag_protocol::photo::clear_attachments(self.docling.data_directory())?;
         self.clear_tool_results()?;
         let busy: i64 = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
@@ -4123,13 +4125,13 @@ impl Store {
                 bail!("名称不能为空")
             };
             c.execute(
-                "UPDATE conversations SET title=? WHERE id=?",
+                "UPDATE conversations SET title=? WHERE id=? AND org_id='' AND user_id=''",
                 params![t.trim(), id],
             )?;
         }
         if let Some(d) = deleted {
             c.execute(
-                "UPDATE conversations SET deleted=? WHERE id=?",
+                "UPDATE conversations SET deleted=? WHERE id=? AND org_id='' AND user_id=''",
                 params![d, id],
             )?;
         }

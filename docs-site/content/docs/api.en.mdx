@@ -389,6 +389,7 @@ Conversation history endpoints (strictly isolated by `(org_id, user_id)`):
 | --- | --- | --- |
 | `400` | `invalid_request` | Missing or invalid `X-SAG-Org-Id` / `X-SAG-User-Id` / `X-SAG-Grants`, or malformed request body |
 | `401` | `unauthorized` | Invalid or revoked API key, or invalid/expired JWT |
+| `403` | `tenant_key_required` | A legacy full-library or folder-scoped key called a tenant-only endpoint (use a `--tenant-service` key) |
 | `403` | `path_not_allowed` | Missing required `read` / `write` permission on the target path, or path escapes org sandbox |
 | `403` | `scope_unavailable` | Current user has no indexed authorized directory yet |
 | `404` | `not_found` / `conversation_not_found` | Directory, file, or conversation not found (or belongs to another org/user) |
