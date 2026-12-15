@@ -551,7 +551,7 @@ impl Store {
  CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(title,heading,body,content='',contentless_delete=1);
  CREATE VIRTUAL TABLE IF NOT EXISTS chunk_vocab USING fts5vocab(chunk_fts,'col');
  CREATE TABLE IF NOT EXISTS preferences(id INTEGER PRIMARY KEY CHECK(id=1),value TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,title TEXT NOT NULL,messages TEXT NOT NULL,updated INTEGER NOT NULL,deleted INTEGER NOT NULL DEFAULT 0);
+ CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,title TEXT NOT NULL,messages TEXT NOT NULL,updated INTEGER NOT NULL,deleted INTEGER NOT NULL DEFAULT 0,org_id TEXT NOT NULL DEFAULT '',user_id TEXT NOT NULL DEFAULT '');
  CREATE TABLE IF NOT EXISTS drafts(path TEXT PRIMARY KEY,value TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS metadata(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS pending_search_refresh(document_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE);
@@ -573,6 +573,24 @@ impl Store {
         if !has_file_log {
             db.execute("ALTER TABLE index_history ADD COLUMN file_log TEXT", [])?;
         }
+        let has_conv_org: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name='org_id')",
+            [], |r| r.get(0),
+        )?;
+        if !has_conv_org {
+            db.execute("ALTER TABLE conversations ADD COLUMN org_id TEXT NOT NULL DEFAULT ''", [])?;
+        }
+        let has_conv_user: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversations') WHERE name='user_id')",
+            [], |r| r.get(0),
+        )?;
+        if !has_conv_user {
+            db.execute("ALTER TABLE conversations ADD COLUMN user_id TEXT NOT NULL DEFAULT ''", [])?;
+        }
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS conversations_tenant ON conversations(org_id, user_id, updated DESC)",
+            [],
+        )?;
         let has_summary: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('index_history') WHERE name='summary')",
             [], |row| row.get(0),
@@ -3938,7 +3956,9 @@ impl Store {
     }
     pub fn conversations(&self) -> Result<Vec<Conversation>> {
         let c = self.connection();
-        let mut q=c.prepare("SELECT id,title,messages,updated,deleted FROM conversations WHERE deleted=0 ORDER BY updated DESC")?;
+        let mut q = c.prepare(
+            "SELECT id,title,messages,updated,deleted FROM conversations WHERE deleted=0 AND org_id='' AND user_id='' ORDER BY updated DESC",
+        )?;
         let mut rows = q.query([])?;
         let mut out = vec![];
         while let Some(r) = rows.next()? {
@@ -3953,8 +3973,99 @@ impl Store {
         Ok(out)
     }
     pub fn put_conversation(&self, c: &Conversation) -> Result<()> {
-        self.connection().execute("INSERT INTO conversations VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET messages=excluded.messages,updated=excluded.updated",params![c.id,c.title,serde_json::to_string(&c.messages)?,c.updated,c.deleted])?;
+        self.connection().execute(
+            "INSERT INTO conversations(id,title,messages,updated,deleted,org_id,user_id) VALUES(?,?,?,?,?,'','') ON CONFLICT(id) DO UPDATE SET messages=excluded.messages,updated=excluded.updated WHERE conversations.org_id='' AND conversations.user_id=''",
+            params![c.id, c.title, serde_json::to_string(&c.messages)?, c.updated, c.deleted],
+        )?;
         Ok(())
+    }
+    pub fn tenant_conversations(
+        &self,
+        org_id: &str,
+        user_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Conversation>> {
+        let c = self.connection();
+        let mut q = c.prepare(
+            "SELECT id,title,messages,updated,deleted FROM conversations WHERE deleted=0 AND org_id=?1 AND user_id=?2 ORDER BY updated DESC LIMIT ?3",
+        )?;
+        let mut rows = q.query(params![org_id, user_id, limit as i64])?;
+        let mut out = vec![];
+        while let Some(r) = rows.next()? {
+            out.push(Conversation {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                messages: serde_json::from_str(&r.get::<_, String>(2)?)?,
+                updated: r.get(3)?,
+                deleted: r.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+    pub fn get_tenant_conversation(
+        &self,
+        id: &str,
+        org_id: &str,
+        user_id: &str,
+    ) -> Result<Option<Conversation>> {
+        let c = self.connection();
+        let mut q = c.prepare(
+            "SELECT id,title,messages,updated,deleted FROM conversations WHERE id=?1 AND org_id=?2 AND user_id=?3 AND deleted=0",
+        )?;
+        let mut rows = q.query(params![id, org_id, user_id])?;
+        if let Some(r) = rows.next()? {
+            Ok(Some(Conversation {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                messages: serde_json::from_str(&r.get::<_, String>(2)?)?,
+                updated: r.get(3)?,
+                deleted: r.get(4)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+    pub fn put_tenant_conversation(
+        &self,
+        c: &Conversation,
+        org_id: &str,
+        user_id: &str,
+    ) -> Result<()> {
+        let conn = self.connection();
+        let owner: Option<(String, String)> = conn
+            .query_row(
+                "SELECT org_id, user_id FROM conversations WHERE id=?1",
+                params![c.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_org, existing_user)) = owner {
+            if existing_org != org_id || existing_user != user_id {
+                bail!("会话不存在或无权访问");
+            }
+            conn.execute(
+                "UPDATE conversations SET title=?2, messages=?3, updated=?4, deleted=?5 WHERE id=?1 AND org_id=?6 AND user_id=?7",
+                params![c.id, c.title, serde_json::to_string(&c.messages)?, c.updated, c.deleted, org_id, user_id],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO conversations(id,title,messages,updated,deleted,org_id,user_id) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![c.id, c.title, serde_json::to_string(&c.messages)?, c.updated, c.deleted, org_id, user_id],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn delete_tenant_conversation(
+        &self,
+        id: &str,
+        org_id: &str,
+        user_id: &str,
+    ) -> Result<bool> {
+        let affected = self.connection().execute(
+            "DELETE FROM conversations WHERE id=?1 AND org_id=?2 AND user_id=?3",
+            params![id, org_id, user_id],
+        )?;
+        Ok(affected > 0)
     }
     pub fn clear_conversations(&self) -> Result<()> {
         let connection = self.connection();

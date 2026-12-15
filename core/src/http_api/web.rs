@@ -474,6 +474,7 @@ fn allowed(op: &Op) -> bool {
                 | ApiAction::ListKeys
                 | ApiAction::CreateKey { .. }
                 | ApiAction::CreateScopedKey { .. }
+                | ApiAction::CreateTenantKey { .. }
                 | ApiAction::CopyKey { .. }
                 | ApiAction::UpdateKeyScope { .. }
                 | ApiAction::RevokeKey { .. } }

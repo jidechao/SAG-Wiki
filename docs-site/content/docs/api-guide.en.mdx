@@ -7,7 +7,7 @@ description: "Start the search service and connect local or LAN applications."
 
 On Linux (Ubuntu 24.04 or Debian 12, x86_64 or ARM64), the standalone CLI can run the HTTP API without the desktop app or a graphical environment. The API shares the knowledge base, index and decision-model configuration with desktop and CLI. Local and LAN access is allowed by default.
 
-The API provides search, folder browsing and service status. Search returns source passages without generating answers or summaries. See the [API reference](/en/docs/api) for parameters, responses and errors.
+The standard API provides search, folder browsing, and service status, returning source passages. With **Multi-organization & multi-user backend mode (Tenant Service)** enabled, it also supports tenant-sandboxed folder creation, streaming file uploads, full/incremental indexing, scoped search, sync/SSE Q&A, and per-user conversation isolation. See the [API reference](/en/docs/api) for full parameters, responses, and errors.
 
 To connect through an MCP client, see the [MCP guide](/en/docs/mcp-guide).
 
@@ -92,8 +92,9 @@ Use the returned absolute paths in the search request's `paths` array to select 
 | `sag api stop` | Close the API and cancel API searches while retaining the shared backend |
 | `sag api status` | Show runtime status and local and LAN addresses for the API and MCP |
 | `sag api mcp config` | Export a configuration with the address and key; see the [MCP guide](/en/docs/mcp-guide) for options |
-| `sag api key create --name NAME` | Create a named key and show its full value |
-| `sag api key list` | List key names, IDs and partial identifiers |
+| `sag api key create --name NAME` | Create a named key and show its full value (add `--path` for folder scope or `--tenant-service` for multi-tenant mode) |
+| `sag api key set-scope KEY_ID ...` | Change a key's scope (`--all`, `--path`, or `--tenant-service`) |
+| `sag api key list` | List key names, IDs, scope types, and partial identifiers |
 | `sag api key revoke KEY_ID` | Revoke a key and cancel its searches |
 | `sag api autostart enable` | Enable the platform's automatic startup mechanism |
 | `sag api autostart disable` | Disable automatic startup |
@@ -135,3 +136,96 @@ Omitting `--path` when creating a key preserves the original full-library behavi
 These grants do not change desktop, local management CLI or separate web-access-code permissions. A web access code is not a project key.
 
 Grants apply to the selected directory locations; later content updates remain accessible. Restricted searches use the indexed files allowed when the request resolves its scope; new files are included on the next search.
+
+## Multi-organization & multi-user backend integration
+
+To run SAG-Wiki as an internal knowledge-base engine where your application backend manages organizations, users, and per-folder permissions, follow the startup, integration, and usage flow below.
+
+### Architecture & security boundaries
+
+- **Request flow**: `App Frontend → App Backend (authenticates user & resolves folder grants) → SAG-Wiki HTTP API`
+- **Key security**: Store the **tenant service key** strictly on your backend server; **never expose it to browsers or end-user clients**.
+- **Physical & logical isolation**: Organization files are sandboxed under `<data_dir>/tenants/<org_id>/`. Request and response paths use org-relative logical paths (e.g. `kb-finance/2026/q1.md`) without exposing host absolute paths, and Q&A conversations are isolated by `(org_id, user_id)`.
+
+### 1. Start the service & configure models
+
+```sh
+# Optional: isolate data per environment (dev / staging / prod)
+export SAG_DATA_DIR="/var/lib/sag-wiki"
+
+# 1) Configure the deep-search decision model (Jev, optional; fast mode needs no model)
+sag config
+
+# 2) Create a tenant service key (or select "Multi-tenant service" in Settings → Remote services → Create key)
+sag api key create --name "App Backend" --tenant-service
+
+# 3) Start the HTTP API (stop both API and web service before changing --host or --port)
+sag api start --host 127.0.0.1 --port 24681
+```
+
+To use **`POST /v1/ask`**, also configure an **answer model** on the server (`sag config` only configures the Jev decision model for deep search):
+
+```sh
+# Start the admin web UI and print its access code
+sag api web start
+sag api web code
+```
+
+Open the web UI (e.g. `http://127.0.0.1:24681`), sign in with the access code, and save your answer model (URL, model name, and API key) under **Settings → Models**. In the admin file tree, tenant roots are displayed as `<org_id> / <kb>` (such as `org-a / kb-finance`) so administrators can inspect indexing status per organization.
+
+### 2. Backend authentication integration
+
+When your backend calls SAG-Wiki on behalf of a user, pass the tenant context in either of two ways:
+
+- **Option A: Service Key + Headers (recommended on internal networks)**
+  - `Authorization: Bearer <TENANT_SERVICE_KEY>`
+  - `X-SAG-Org-Id`: organization ID (e.g. `org-a`)
+  - `X-SAG-User-Id`: user ID (e.g. `user-1`)
+  - `X-SAG-Grants`: JSON array of folder grants for this request, e.g. `[{"path":"kb-finance","permission":"write"},{"path":"kb-shared","permission":"read"}]`. **Base64URL (or standard Base64) encoding is recommended** to avoid shell or proxy quote-escaping issues.
+- **Option B: HS256 signed JWT (recommended across gateways)**
+  - Sign a JWT with `<TENANT_SERVICE_KEY>` using HMAC-SHA256 and pass it via `Authorization: Bearer <JWT>` with claims `org_id`, `user_id`, `grants`, and `exp` (Unix timestamp in seconds).
+
+### 3. End-to-end usage example
+
+Example for `user-1` in `org-a` (`write` on `kb-finance`, `read` on `kb-shared`):
+
+```sh
+export SAG_API_URL='http://127.0.0.1:24681'
+export SAG_TENANT_KEY='<TENANT_SERVICE_KEY>'
+# Base64-encode grants JSON to avoid shell quote escaping
+export GRANTS_B64=$(printf '%s' '[{"path":"kb-finance","permission":"write"},{"path":"kb-shared","permission":"read"}]' | base64 | tr -d '\n')
+
+# 1) Create a knowledge-base folder (top-level folder is auto-registered for indexing & watching)
+curl --fail-with-body -X POST "$SAG_API_URL/v1/folders" \
+  -H "Authorization: Bearer $SAG_TENANT_KEY" \
+  -H "X-SAG-Org-Id: org-a" -H "X-SAG-User-Id: user-1" -H "X-SAG-Grants: $GRANTS_B64" \
+  -H "Content-Type: application/json" \
+  -d '{"path":"kb-finance/2026"}'
+
+# 2) Upload a file (auto-queues incremental indexing; supports multipart/form-data & application/octet-stream)
+curl --fail-with-body -X POST "$SAG_API_URL/v1/files/upload" \
+  -H "Authorization: Bearer $SAG_TENANT_KEY" \
+  -H "X-SAG-Org-Id: org-a" -H "X-SAG-User-Id: user-1" -H "X-SAG-Grants: $GRANTS_B64" \
+  -F "folder=kb-finance" -F "path=2026/q1.md" -F "overwrite=true" -F "file=@./q1.md"
+
+# 3) Check indexing status
+curl --fail-with-body "$SAG_API_URL/v1/index/status?path=kb-finance" \
+  -H "Authorization: Bearer $SAG_TENANT_KEY" \
+  -H "X-SAG-Org-Id: org-a" -H "X-SAG-User-Id: user-1" -H "X-SAG-Grants: $GRANTS_B64"
+
+# 4) Run scoped search (logical paths in request and response)
+curl --fail-with-body -X POST "$SAG_API_URL/v1/search" \
+  -H "Authorization: Bearer $SAG_TENANT_KEY" \
+  -H "X-SAG-Org-Id: org-a" -H "X-SAG-User-Id: user-1" -H "X-SAG-Grants: $GRANTS_B64" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"Q1 revenue highlights","mode":"fast","paths":["kb-finance"],"limit":10}'
+
+# 5) Run scoped Q&A (stream: false for sync JSON; stream: true for SSE)
+curl --fail-with-body -X POST "$SAG_API_URL/v1/ask" \
+  -H "Authorization: Bearer $SAG_TENANT_KEY" \
+  -H "X-SAG-Org-Id: org-a" -H "X-SAG-User-Id: user-1" -H "X-SAG-Grants: $GRANTS_B64" \
+  -H "Content-Type: application/json" \
+  -d '{"question":"Summarize the Q1 report","paths":["kb-finance"],"stream":false}'
+```
+
+See the [API reference](/en/docs/api#multi-organization--multi-user-backend-mode-tenant-service) for the complete request/response schemas, SSE event formats, and error codes.

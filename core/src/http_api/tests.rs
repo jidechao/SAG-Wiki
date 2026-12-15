@@ -1118,3 +1118,428 @@ async fn web_can_exclude_and_restore_one_file() {
     );
     fixture.finish().await;
 }
+
+async fn tenant_key(f: &Fixture, name: &str) -> String {
+    let created = f
+        .service
+        .api
+        .manage(ApiAction::CreateTenantKey { name: name.into() }, &f.service)
+        .await
+        .unwrap();
+    created["key"].as_str().unwrap().to_owned()
+}
+
+fn encode_grants(grants: Value) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(grants.to_string().as_bytes())
+}
+
+#[tokio::test]
+async fn tenant_org_and_user_isolation_folders_upload_index_and_search() {
+    let f = Fixture::new().await;
+    let legacy = f.key("legacy").await;
+    let legacy_token = legacy["key"].as_str().unwrap();
+    let service_key = tenant_key(&f, "backend-service").await;
+    let client = reqwest::Client::new();
+
+    // Legacy key cannot call tenant-only endpoints
+    let denied = client
+        .post(format!("{}/v1/folders", f.url))
+        .bearer_auth(legacy_token)
+        .json(&json!({"path": "kb-a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let org_a_u1_grants = encode_grants(json!([
+        {"path": "kb-finance", "permission": "write"},
+        {"path": "kb-shared", "permission": "read"}
+    ]));
+    let org_a_u3_grants = encode_grants(json!([
+        {"path": "kb-shared", "permission": "read"}
+    ]));
+    let org_b_u1_grants = encode_grants(json!([
+        {"path": "*", "permission": "write"}
+    ]));
+
+    // 1. Dynamic folder creation in Org A
+    let created = client
+        .post(format!("{}/v1/folders", f.url))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "user-1")
+        .header("x-sag-grants", &org_a_u1_grants)
+        .json(&json!({"path": "kb-finance/2026"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_body: Value = created.json().await.unwrap();
+    assert_eq!(created_body["path"], "kb-finance/2026");
+    assert_eq!(created_body["root"], "kb-finance");
+
+    // Read-only grant cannot create folder
+    let ro_create = client
+        .post(format!("{}/v1/folders", f.url))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "user-1")
+        .header("x-sag-grants", &org_a_u1_grants)
+        .json(&json!({"path": "kb-shared/sub"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ro_create.status(), StatusCode::FORBIDDEN);
+
+    // 2. Upload via application/octet-stream + conflict + overwrite
+    let upload_url = format!(
+        "{}/v1/files/upload?folder=kb-finance&path=2026/report.md",
+        f.url
+    );
+    let up1 = client
+        .post(&upload_url)
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "user-1")
+        .header("x-sag-grants", &org_a_u1_grants)
+        .header("content-type", "application/octet-stream")
+        .body("# Finance\n\norgalphaxxx version one\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up1.status(), StatusCode::CREATED);
+
+    // Duplicate without overwrite returns 409
+    let conflict = client
+        .post(&upload_url)
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "user-1")
+        .header("x-sag-grants", &org_a_u1_grants)
+        .header("content-type", "application/octet-stream")
+        .body("# Finance\n\norgalphaxxx version two\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    // Duplicate with overwrite=true succeeds
+    let overwrite = client
+        .post(format!("{upload_url}&overwrite=true"))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "user-1")
+        .header("x-sag-grants", &org_a_u1_grants)
+        .header("content-type", "application/octet-stream")
+        .body("# Finance\n\norgalphaxxx overwritten content\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overwrite.status(), StatusCode::CREATED);
+    assert_eq!(overwrite.json::<Value>().await.unwrap()["overwritten"], true);
+
+    // 3. Upload via multipart/form-data
+    let boundary = "----SAGTestBoundary987654";
+    let multipart_body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"folder\"\r\n\r\n\
+         kb-finance\r\n\
+         --{boundary}\r\n\
+         Content-Disposition: form-data; name=\"path\"\r\n\r\n\
+         2026/multipart.md\r\n\
+         --{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"multipart.md\"\r\n\
+         Content-Type: text/markdown\r\n\r\n\
+         # Multipart\n\nmultipartyyy uploaded cleanly\n\r\n\
+         --{boundary}--\r\n"
+    );
+    let mp = client
+        .post(format!("{}/v1/files/upload", f.url))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "user-1")
+        .header("x-sag-grants", &org_a_u1_grants)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(multipart_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mp.status(), StatusCode::CREATED);
+    assert_eq!(
+        mp.json::<Value>().await.unwrap()["path"],
+        "kb-finance/2026/multipart.md"
+    );
+
+    // 4. Org B uploads its own secret file
+    let org_b_up = client
+        .post(format!(
+            "{}/v1/files/upload?folder=kb-secret&path=secret.md",
+            f.url
+        ))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-b")
+        .header("x-sag-user-id", "user-b")
+        .header("x-sag-grants", &org_b_u1_grants)
+        .header("content-type", "application/octet-stream")
+        .body("# Secret\n\norgalphaxxx orgbsecretzzz\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(org_b_up.status(), StatusCode::CREATED);
+
+    // 5. Trigger incremental and full index
+    let inc = client
+        .post(format!("{}/v1/index/incremental", f.url))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "user-1")
+        .header("x-sag-grants", &org_a_u1_grants)
+        .json(&json!({"paths": ["kb-finance/2026/report.md"], "force_reindex": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inc.status(), StatusCode::ACCEPTED);
+
+    let full = client
+        .post(format!("{}/v1/index/full", f.url))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "user-1")
+        .header("x-sag-grants", &org_a_u1_grants)
+        .json(&json!({"paths": ["kb-finance"], "verify": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(full.status(), StatusCode::ACCEPTED);
+
+    // Wait until background indexer indexes both uploaded files in Org A
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let resp = client
+                .post(format!("{}/v1/search", f.url))
+                .bearer_auth(&service_key)
+                .header("x-sag-org-id", "org-a")
+                .header("x-sag-user-id", "user-1")
+                .header("x-sag-grants", &org_a_u1_grants)
+                .json(&json!({"query": "multipartyyy", "mode": "fast"}))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            if !resp["results"].as_array().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // 6. Verify search isolation: Org A User 1 sees ONLY Org A logical paths, not Org B or legacy roots
+    let search_a = client
+        .post(format!("{}/v1/search", f.url))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "user-1")
+        .header("x-sag-grants", &org_a_u1_grants)
+        .json(&json!({"query": "orgalphaxxx", "mode": "fast"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let results = search_a["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "{results:#?}");
+    assert_eq!(results[0]["path"], "kb-finance/2026/report.md");
+
+    // Org A User 3 (only kb-shared) cannot see kb-finance
+    let search_u3 = client
+        .post(format!("{}/v1/search", f.url))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "user-3")
+        .header("x-sag-grants", &org_a_u3_grants)
+        .json(&json!({"query": "orgalphaxxx", "mode": "fast"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(search_u3["results"].as_array().unwrap().is_empty());
+
+    // Org A User 3 requesting kb-finance explicitly gets 403
+    let forbidden_search = client
+        .post(format!("{}/v1/search", f.url))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "user-3")
+        .header("x-sag-grants", &org_a_u3_grants)
+        .json(&json!({"query": "orgalpha_unique_token", "mode": "fast", "paths": ["kb-finance"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_search.status(), StatusCode::FORBIDDEN);
+
+    // Index status returns logical root paths
+    let idx_status = client
+        .get(format!("{}/v1/index/status", f.url))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "user-1")
+        .header("x-sag-grants", &org_a_u1_grants)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(idx_status["roots"][0]["path"], "kb-finance");
+
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn tenant_ask_sync_and_sse_and_conversation_isolation() {
+    let f = Fixture::new().await;
+    let service_key = tenant_key(&f, "ask-backend").await;
+
+    // Spin up a local mock OpenAI Chat Completions streaming server
+    let mock_llm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_llm.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = mock_llm.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let mut req = Vec::new();
+                while let Ok(n) = socket.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&req[..end]);
+                        let len = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.to_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if req.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let body = concat!(
+                    "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"这是测试\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"回答。\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Configure answer model pointing to mock server
+    let mut settings = f.service.store.settings().unwrap();
+    settings.answer.url = format!("http://{mock_addr}/v1");
+    settings.answer.model = "mock-answer-model".into();
+    settings.answer.auth_mode = crate::types::ModelAuthMode::Bearer;
+    f.service.store.save_settings(&settings).unwrap();
+    crate::models::save_secret(&f.service.data_dir, "answer", "test-answer-key").unwrap();
+
+    let grants = encode_grants(json!([{"path": "kb-a", "permission": "write"}]));
+    let client = reqwest::Client::new();
+
+    // 1. Sync JSON ask (stream: false)
+    let sync_resp = client
+        .post(format!("{}/v1/ask", f.url))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "alice")
+        .header("x-sag-grants", &grants)
+        .json(&json!({"question": "你好", "stream": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.status(), StatusCode::OK);
+    let sync_body: Value = sync_resp.json().await.unwrap();
+    assert_eq!(sync_body["answer"], "这是测试回答。");
+    let conv_id = sync_body["conversation_id"].as_str().unwrap().to_owned();
+
+    // 2. SSE streaming ask (stream: true) continuing the same conversation
+    let sse_resp = client
+        .post(format!("{}/v1/ask", f.url))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "alice")
+        .header("x-sag-grants", &grants)
+        .json(&json!({
+            "question": "继续说明",
+            "conversation_id": conv_id,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert!(sse_resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/event-stream"));
+    let sse_text = sse_resp.text().await.unwrap();
+    assert!(sse_text.contains("event: delta"), "{sse_text}");
+    assert!(sse_text.contains("event: done"), "{sse_text}");
+    assert!(sse_text.contains("这是测试回答。"), "{sse_text}");
+
+    // 3. Conversation isolation: bob (same org) cannot read or delete alice's conversation
+    let bob_get = client
+        .get(format!("{}/v1/conversations/{conv_id}", f.url))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "bob")
+        .header("x-sag-grants", &grants)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_get.status(), StatusCode::NOT_FOUND);
+
+    // Alice can list and fetch her conversation (with 2 turns)
+    let alice_get = client
+        .get(format!("{}/v1/conversations/{conv_id}", f.url))
+        .bearer_auth(&service_key)
+        .header("x-sag-org-id", "org-a")
+        .header("x-sag-user-id", "alice")
+        .header("x-sag-grants", &grants)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_get.status(), StatusCode::OK);
+    let alice_conv: Value = alice_get.json().await.unwrap();
+    assert_eq!(alice_conv["messages"].as_array().unwrap().len(), 2);
+
+    // Local desktop conversations() must NOT include tenant conversations
+    assert!(f.service.store.conversations().unwrap().is_empty());
+
+    mock_task.abort();
+    f.finish().await;
+}

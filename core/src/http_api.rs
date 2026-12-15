@@ -33,7 +33,11 @@ use tokio_util::sync::CancellationToken;
 
 mod access;
 use access::KeyScope;
+mod ask;
 mod mcp;
+mod tenant;
+mod tenant_files;
+mod tenant_index;
 mod web;
 
 pub use mcp::serve_stdio as serve_mcp_stdio;
@@ -434,6 +438,7 @@ impl ApiService {
                 let scope = KeyScope::create(&service.store, sag_protocol::ApiScope::Folders { paths })?;
                 self.create_key(name, scope)
             }
+            ApiAction::CreateTenantKey { name } => self.create_key(name, KeyScope::TenantService),
             ApiAction::UpdateKeyScope { id, scope } => {
                 let scope = KeyScope::create(&service.store, scope)?;
                 let mut c = self.config.lock().unwrap().clone();
@@ -497,25 +502,79 @@ impl ApiService {
         self.save(c)?;
         Ok(result)
     }
-    fn authenticate(&self, request: &Request<Incoming>) -> Option<(KeyScope, CancellationToken, CancellationToken)> {
+    fn authenticate(
+        &self,
+        request: &Request<Incoming>,
+    ) -> std::result::Result<(RequestAuth, CancellationToken, CancellationToken), ApiError> {
         let header = request
             .headers()
-            .get(hyper::header::AUTHORIZATION)?
-            .to_str()
-            .ok()?;
-        let (scheme, secret) = header.split_once(' ')?;
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(ApiError::unauthorized)?;
+        let (scheme, secret) = header.split_once(' ').ok_or_else(ApiError::unauthorized)?;
         if !scheme.eq_ignore_ascii_case("Bearer") || secret.is_empty() {
-            return None;
+            return Err(ApiError::unauthorized());
         }
         let digest = Sha256::digest(secret.as_bytes());
         let c = self.config.lock().unwrap();
-        if !c.enabled { return None; }
-        c
+        if !c.enabled {
+            return Err(ApiError::unauthorized());
+        }
+        if let Some(k) = c
             .keys
             .iter()
             .find(|k| bool::from(k.digest.ct_eq(digest.as_slice())))
-            .map(|k| (k.scope.clone(), k.cancel.clone(), c.api_cancel.clone()))
+        {
+            if matches!(k.scope, KeyScope::TenantService) {
+                let ctx = tenant::parse_headers(request)?;
+                return Ok((
+                    RequestAuth::Tenant(ctx),
+                    k.cancel.clone(),
+                    c.api_cancel.clone(),
+                ));
+            }
+            return Ok((
+                RequestAuth::Legacy(k.scope.clone()),
+                k.cancel.clone(),
+                c.api_cancel.clone(),
+            ));
+        }
+        // Fallback: HS256 JWT signed by any configured TenantService key
+        if secret.matches('.').count() == 2 {
+            let mut expired_err = None;
+            for k in c
+                .keys
+                .iter()
+                .filter(|k| matches!(k.scope, KeyScope::TenantService))
+            {
+                let Some(ref key_secret) = k.secret else {
+                    continue;
+                };
+                match tenant::verify_hs256_jwt(secret, key_secret) {
+                    Ok(ctx) => {
+                        return Ok((
+                            RequestAuth::Tenant(ctx),
+                            k.cancel.clone(),
+                            c.api_cancel.clone(),
+                        ));
+                    }
+                    Err(err) if err.code == "token_expired" => {
+                        expired_err = Some(err);
+                    }
+                    Err(_) => {}
+                }
+            }
+            if let Some(err) = expired_err {
+                return Err(err);
+            }
+        }
+        Err(ApiError::unauthorized())
     }
+}
+
+enum RequestAuth {
+    Legacy(KeyScope),
+    Tenant(tenant::TenantContext),
 }
 fn key_metadata(k: &Key) -> Value {
     json!({"id":k.id,"name":k.name,"prefix":k.prefix,"created_at":k.created_at,"copyable":k.secret.is_some(),"scope":k.scope.public()})
@@ -629,24 +688,73 @@ async fn handle_http(
         return web::handle(request, service, &api, stop, disconnected, local, &id).await;
     }
     let is_mcp = request.uri().path() == "/mcp";
-    let Some((access, key, api_enabled)) = api.authenticate(&request) else {
-        let mut response = ApiError::unauthorized().response(&id);
-        if is_mcp {
-            response.headers_mut().insert(hyper::header::WWW_AUTHENTICATE, hyper::header::HeaderValue::from_static("Bearer"));
+    let (auth, key, api_enabled) = match api.authenticate(&request) {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            let mut resp = err.response(&id);
+            if is_mcp && resp.status() == StatusCode::UNAUTHORIZED {
+                resp.headers_mut().insert(
+                    hyper::header::WWW_AUTHENTICATE,
+                    hyper::header::HeaderValue::from_static("Bearer"),
+                );
+            }
+            return resp;
         }
-        return response;
     };
     let Some(service) = service.upgrade() else {
         return ApiError::stopped().response(&id);
     };
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
+    let stream_shutdown = CancellationToken::new();
+    {
+        let s = stream_shutdown.clone();
+        let k = key.clone();
+        let a = api_enabled.clone();
+        let st = stop.clone();
+        let d = disconnected.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = k.cancelled() => s.cancel(),
+                _ = a.cancelled() => s.cancel(),
+                _ = st.cancelled() => s.cancel(),
+                _ = d.cancelled() => s.cancel(),
+                _ = s.cancelled() => {}
+            }
+        });
+    }
     let operation = async {
         if is_mcp {
             request.headers_mut().remove(hyper::header::AUTHORIZATION);
-            mcp::handle(request, service, access, cancel.clone(), started, &id, local).await
+            let scope = match auth {
+                RequestAuth::Legacy(scope) => scope,
+                RequestAuth::Tenant(ctx) => {
+                    let store = service.store.clone();
+                    let data_dir = service.data_dir.clone();
+                    tokio::task::spawn_blocking(move || ctx.effective_key_scope(&data_dir, &store))
+                        .await
+                        .map_err(ApiError::internal)??
+                        .ok_or_else(|| {
+                            ApiError::new(
+                                StatusCode::FORBIDDEN,
+                                "scope_unavailable",
+                                "当前用户尚无已建立索引的授权目录",
+                            )
+                        })?
+                }
+            };
+            mcp::handle(request, service, scope, cancel.clone(), started, &id, local).await
         } else {
-            dispatch(request, service, access, cancel.clone(), started, &id).await.map(|value| response(StatusCode::OK, value))
+            dispatch(
+                request,
+                service,
+                auth,
+                cancel.clone(),
+                stream_shutdown.clone(),
+                started,
+                &id,
+            )
+            .await
         }
     };
     let result = tokio::select! {
@@ -681,59 +789,226 @@ fn deep() -> String {
 fn limit() -> usize {
     10
 }
+fn tenant_only_error() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "tenant_key_required",
+        "此接口仅支持租户服务密钥调用",
+    )
+}
+
+fn parse_single_path_query(uri: &hyper::Uri) -> std::result::Result<Option<String>, ApiError> {
+    let url = reqwest::Url::parse(&format!("http://localhost{uri}")).map_err(ApiError::bad)?;
+    let mut path = None;
+    for (key, value) in url.query_pairs() {
+        if key != "path" || path.is_some() {
+            return Err(ApiError::bad("仅支持一个 path 查询参数"));
+        }
+        path = Some(value.into_owned());
+    }
+    Ok(path)
+}
+
+fn tenant_folders(
+    service: &Service,
+    tenant: &tenant::TenantContext,
+    query_path: Option<&str>,
+) -> std::result::Result<Value, ApiError> {
+    let Some(scope) = tenant.effective_key_scope(&service.data_dir, &service.store)? else {
+        if let Some(raw) = query_path {
+            let logical = tenant::normalize_logical_path(raw, false)?;
+            tenant.check_permission(&logical, tenant::Permission::Read)?;
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "目录不存在或尚未建立索引",
+            ));
+        }
+        return Ok(json!({ "folders": [] }));
+    };
+    let abs_query = match query_path {
+        Some(raw) => {
+            let logical = tenant::normalize_logical_path(raw, false)?;
+            tenant.check_permission(&logical, tenant::Permission::Read)?;
+            let phys = tenant.physical_path(&service.data_dir, &logical)?;
+            let canon = tenant.verify_within_org(&service.data_dir, &phys)?;
+            Some(crate::store::path_text(&canon).map_err(ApiError::internal)?)
+        }
+        None => None,
+    };
+    let mut out = folders(&service.store, abs_query.as_deref(), &scope, None)?;
+    if let Some(arr) = out.get_mut("folders").and_then(|v| v.as_array_mut()) {
+        for item in arr.iter_mut() {
+            if let Some(abs) = item.get("path").and_then(|v| v.as_str()) {
+                if let Some(logical) = tenant.to_logical_path(&service.data_dir, Path::new(abs)) {
+                    item["path"] = json!(logical);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 async fn dispatch(
     request: Request<Incoming>,
     service: Arc<Service>,
-    access: KeyScope,
+    auth: RequestAuth,
     cancel: CancellationToken,
+    stream_shutdown: CancellationToken,
     started: Instant,
     id: &str,
-) -> std::result::Result<Value, ApiError> {
-    let path = request.uri().path();
-    let expected = match path {
-        "/v1/search" => hyper::Method::POST,
-        "/v1/folders" | "/v1/status" => hyper::Method::GET,
-        _ => {
+) -> std::result::Result<HttpResponse, ApiError> {
+    let path = request.uri().path().to_owned();
+    let method = request.method().clone();
+
+    // Dynamic path: /v1/conversations/{id}
+    if let Some(conv_id) = path.strip_prefix("/v1/conversations/") {
+        if conv_id.is_empty() || conv_id.contains('/') {
             return Err(ApiError::new(
                 StatusCode::NOT_FOUND,
                 "not_found",
                 "接口不存在",
-            ))
+            ));
         }
-    };
-    if request.method() != expected {
-        return Err(ApiError::new(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method_not_allowed",
-            "HTTP 方法不受支持",
-        ));
-    }
-    match path {
-        "/v1/status" => {
-            let c = service.api.config.lock().unwrap().clone();
-            let store = service.store.clone();
-            let roots = tokio::task::spawn_blocking(move || access.status_roots(&store))
-                .await.map_err(ApiError::internal)??;
-            Ok(
-                json!({"version":sag_protocol::BUILD_VERSION,"api":{"enabled":c.enabled,"running":true},"decision_configured":service.cli.status().map_err(ApiError::internal)?.jev_configured,"roots":roots}),
-            )
-        }
-        "/v1/folders" => {
-            let url = reqwest::Url::parse(&format!("http://localhost{}", request.uri()))
-                .map_err(ApiError::bad)?;
-            let mut path = None;
-            for (key, value) in url.query_pairs() {
-                if key != "path" || path.is_some() {
-                    return Err(ApiError::bad("仅支持一个 path 查询参数"));
-                }
-                path = Some(value.into_owned());
+        let RequestAuth::Tenant(tenant) = auth else {
+            return Err(tenant_only_error());
+        };
+        let conv_id = conv_id.to_owned();
+        return match method {
+            hyper::Method::GET => {
+                let svc = service.clone();
+                tokio::task::spawn_blocking(move || ask::get_conversation(&svc, &tenant, &conv_id))
+                    .await
+                    .map_err(ApiError::internal)?
             }
-            let store = service.store.clone();
-            tokio::task::spawn_blocking(move || folders(&store, path.as_deref(), &access, None))
+            hyper::Method::DELETE => {
+                let svc = service.clone();
+                tokio::task::spawn_blocking(move || {
+                    ask::delete_conversation(&svc, &tenant, &conv_id)
+                })
                 .await
                 .map_err(ApiError::internal)?
+            }
+            _ => Err(ApiError::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "HTTP 方法不受支持",
+            )),
+        };
+    }
+
+    match (method, path.as_str()) {
+        (hyper::Method::GET, "/v1/status") => match auth {
+            RequestAuth::Legacy(access) => {
+                let c = service.api.config.lock().unwrap().clone();
+                let store = service.store.clone();
+                let roots = tokio::task::spawn_blocking(move || access.status_roots(&store))
+                    .await
+                    .map_err(ApiError::internal)??;
+                Ok(response(
+                    StatusCode::OK,
+                    json!({"version":sag_protocol::BUILD_VERSION,"api":{"enabled":c.enabled,"running":true},"decision_configured":service.cli.status().map_err(ApiError::internal)?.jev_configured,"roots":roots}),
+                ))
+            }
+            RequestAuth::Tenant(tenant) => {
+                let c = service.api.config.lock().unwrap().clone();
+                let settings = service.store.settings().map_err(ApiError::internal)?;
+                let answer_configured = !settings.answer.model.trim().is_empty();
+                let decision_configured = service
+                    .cli
+                    .status()
+                    .map_err(ApiError::internal)?
+                    .jev_configured;
+                let org_id = tenant.org_id.clone();
+                let user_id = tenant.user_id.clone();
+                let svc = service.clone();
+                let roots_resp = tokio::task::spawn_blocking(move || {
+                    tenant_index::index_status(&svc, &tenant, None)
+                })
+                .await
+                .map_err(ApiError::internal)??;
+                let roots_bytes = roots_resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map_err(ApiError::internal)?
+                    .to_bytes();
+                let roots_val: Value =
+                    serde_json::from_slice(&roots_bytes).unwrap_or_else(|_| json!({"roots":[]}));
+                Ok(response(
+                    StatusCode::OK,
+                    json!({
+                        "version": sag_protocol::BUILD_VERSION,
+                        "api": {"enabled": c.enabled, "running": true},
+                        "decision_configured": decision_configured,
+                        "answer_configured": answer_configured,
+                        "org_id": org_id,
+                        "user_id": user_id,
+                        "roots": roots_val["roots"]
+                    }),
+                ))
+            }
+        },
+        (hyper::Method::GET, "/v1/folders") => {
+            let query_path = parse_single_path_query(request.uri())?;
+            match auth {
+                RequestAuth::Legacy(access) => {
+                    let store = service.store.clone();
+                    let val = tokio::task::spawn_blocking(move || {
+                        folders(&store, query_path.as_deref(), &access, None)
+                    })
+                    .await
+                    .map_err(ApiError::internal)??;
+                    Ok(response(StatusCode::OK, val))
+                }
+                RequestAuth::Tenant(tenant) => {
+                    let svc = service.clone();
+                    let val = tokio::task::spawn_blocking(move || {
+                        tenant_folders(&svc, &tenant, query_path.as_deref())
+                    })
+                    .await
+                    .map_err(ApiError::internal)??;
+                    Ok(response(StatusCode::OK, val))
+                }
+            }
         }
-        "/v1/search" => {
+        (hyper::Method::POST, "/v1/folders") => {
+            let RequestAuth::Tenant(tenant) = auth else {
+                return Err(tenant_only_error());
+            };
+            tenant_files::create_folder(request, &service, &tenant).await
+        }
+        (hyper::Method::POST, "/v1/files/upload") => {
+            let RequestAuth::Tenant(tenant) = auth else {
+                return Err(tenant_only_error());
+            };
+            tenant_files::upload_file(request, &service, &tenant).await
+        }
+        (hyper::Method::POST, "/v1/index/full") => {
+            let RequestAuth::Tenant(tenant) = auth else {
+                return Err(tenant_only_error());
+            };
+            tenant_index::full_index(request, &service, &tenant).await
+        }
+        (hyper::Method::POST, "/v1/index/incremental") => {
+            let RequestAuth::Tenant(tenant) = auth else {
+                return Err(tenant_only_error());
+            };
+            tenant_index::incremental_index(request, &service, &tenant).await
+        }
+        (hyper::Method::GET, "/v1/index/status") => {
+            let RequestAuth::Tenant(tenant) = auth else {
+                return Err(tenant_only_error());
+            };
+            let query_path = parse_single_path_query(request.uri())?;
+            let svc = service.clone();
+            tokio::task::spawn_blocking(move || {
+                tenant_index::index_status(&svc, &tenant, query_path.as_deref())
+            })
+            .await
+            .map_err(ApiError::internal)?
+        }
+        (hyper::Method::POST, "/v1/search") => {
             let content_type = request
                 .headers()
                 .get(hyper::header::CONTENT_TYPE)
@@ -771,10 +1046,89 @@ async fn dispatch(
                     }
                 })?
                 .to_bytes();
-            let input: SearchRequest = serde_json::from_slice(&bytes).map_err(ApiError::bad)?;
-            run_search(service, input, access, cancel, started, id.to_owned()).await
+            let mut input: SearchRequest = serde_json::from_slice(&bytes).map_err(ApiError::bad)?;
+            match auth {
+                RequestAuth::Legacy(access) => {
+                    let val =
+                        run_search(service, input, access, cancel, started, id.to_owned()).await?;
+                    Ok(response(StatusCode::OK, val))
+                }
+                RequestAuth::Tenant(tenant) => {
+                    if !input.paths.is_empty() {
+                        input.paths = tenant.resolve_requested_logical_paths(
+                            &service.data_dir,
+                            &input.paths,
+                            tenant::Permission::Read,
+                        )?;
+                    }
+                    let Some(scope) =
+                        tenant.effective_key_scope(&service.data_dir, &service.store)?
+                    else {
+                        return Ok(response(
+                            StatusCode::OK,
+                            json!({
+                                "request_id": id,
+                                "mode": input.mode,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                                "results": [],
+                                "truncated": false
+                            }),
+                        ));
+                    };
+                    let data_dir = service.data_dir.clone();
+                    let mut val =
+                        run_search(service, input, scope, cancel, started, id.to_owned()).await?;
+                    if let Some(results) = val.get_mut("results").and_then(|v| v.as_array_mut()) {
+                        for item in results.iter_mut() {
+                            if let Some(abs) = item.get("path").and_then(|v| v.as_str()) {
+                                if let Some(logical) =
+                                    tenant.to_logical_path(&data_dir, Path::new(abs))
+                                {
+                                    item["path"] = json!(logical);
+                                }
+                            }
+                        }
+                    }
+                    Ok(response(StatusCode::OK, val))
+                }
+            }
         }
-        _ => unreachable!(),
+        (hyper::Method::POST, "/v1/ask") => {
+            let RequestAuth::Tenant(tenant) = auth else {
+                return Err(tenant_only_error());
+            };
+            ask::handle_ask(
+                request,
+                service,
+                tenant,
+                cancel,
+                stream_shutdown,
+                started,
+                id.to_owned(),
+            )
+            .await
+        }
+        (hyper::Method::GET, "/v1/conversations") => {
+            let RequestAuth::Tenant(tenant) = auth else {
+                return Err(tenant_only_error());
+            };
+            let svc = service.clone();
+            tokio::task::spawn_blocking(move || ask::list_conversations(&svc, &tenant))
+                .await
+                .map_err(ApiError::internal)?
+        }
+        (_, "/v1/status" | "/v1/folders" | "/v1/files/upload" | "/v1/index/full" | "/v1/index/incremental" | "/v1/index/status" | "/v1/search" | "/v1/ask" | "/v1/conversations") => {
+            Err(ApiError::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "HTTP 方法不受支持",
+            ))
+        }
+        _ => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "接口不存在",
+        )),
     }
 }
 async fn run_search(

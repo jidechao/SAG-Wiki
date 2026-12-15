@@ -229,3 +229,162 @@ HTTP MCP `search` (fast/deep) and `/v1/search` accept `exclude`: `{"query":"auth
 With exclusions, each search uses the files allowed when filtering runs; newly added files are included on the next search.
 
 Folder grants apply before retrieval and decision scoring, with the same restrictions for fast/deep and MCP. Converted PDF/Office documents inherit access from their original source directories; do not grant the conversion storage directory. An unavailable grant returns an error and never falls back to full-library search.
+
+## Multi-organization & multi-user backend mode (Tenant Service)
+
+A **tenant service key** created with `sag api key create --name "Backend" --tenant-service` — or by selecting **Multi-tenant service** under **Settings → Remote services → API Key** in the desktop or web UI — enables stateless multi-tenant calls. Your backend passes tenant identity and per-folder grants in either of two ways:
+
+1. **Service Key + Headers**:
+   - `Authorization: Bearer <TENANT_SERVICE_KEY>`
+   - `X-SAG-Org-Id`: organization ID (1–64 ASCII alphanumeric, `_`, `-`)
+   - `X-SAG-User-Id`: user ID (1–128 ASCII alphanumeric and `_` `-` `.` `@`)
+   - `X-SAG-Grants`: Base64URL-encoded (or standard Base64-encoded) JSON array (raw JSON array is also accepted), e.g. `[{"path":"kb-finance","permission":"write"},{"path":"kb-shared","permission":"read"}]`; `permission` is `read` or `write` (`write` implies `read`), and `path` is an org-relative logical path (`*` covers all knowledge bases in the org).
+2. **HS256 signed JWT**:
+   - Sign a JWT with the tenant service key secret using HMAC-SHA256 and pass it via `Authorization: Bearer <JWT>`. Example payload:
+
+```json
+{
+  "org_id": "org-a",
+  "user_id": "user-1",
+  "grants": [
+    { "path": "kb-finance", "permission": "write" },
+    { "path": "kb-shared", "permission": "read" }
+  ],
+  "exp": 1800000000
+}
+```
+
+In tenant mode, files are stored strictly under `<data_dir>/tenants/<org_id>/`. Request and response paths use org-relative logical paths (e.g. `kb-finance/2026/report.md`) without exposing host absolute paths.
+
+### Dynamic folder creation
+
+<ApiEndpoint method="POST" path="/v1/folders" />
+
+Requires `write` permission on the target path. Creating a top-level org knowledge-base folder automatically registers it as an indexed root and enables watching. Returns `201` when newly created or `200` if it already exists.
+
+Request body:
+
+```json
+{ "path": "kb-finance/2026/q1" }
+```
+
+Response example:
+
+```json
+{
+  "path": "kb-finance/2026/q1",
+  "root": "kb-finance",
+  "created": true
+}
+```
+
+### Streaming file upload
+
+<ApiEndpoint method="POST" path="/v1/files/upload" />
+
+Requires `write` permission, supports up to **512 MB** per file, and automatically queues incremental indexing after atomic persistence (`201`). Returns `409 file_exists` if the target file already exists and `overwrite=false` (default). Supports both upload protocols:
+
+- **`Content-Type: application/octet-stream`**: pass `folder`, `path`, and `overwrite=false|true` in query parameters with raw file bytes in the body:
+  ```sh
+  curl -X POST "$SAG_API_URL/v1/files/upload?folder=kb-finance&path=2026/q1.md&overwrite=true" \
+    -H "Authorization: Bearer $SAG_TENANT_KEY" \
+    -H "X-SAG-Org-Id: org-a" -H "X-SAG-User-Id: user-1" -H "X-SAG-Grants: $GRANTS_B64" \
+    -H "Content-Type: application/octet-stream" \
+    --data-binary "@./q1.md"
+  ```
+- **`Content-Type: multipart/form-data`**: pass `folder`, `path` (defaults to the uploaded filename), `overwrite`, and `file` as form fields:
+  ```sh
+  curl -X POST "$SAG_API_URL/v1/files/upload" \
+    -H "Authorization: Bearer $SAG_TENANT_KEY" \
+    -H "X-SAG-Org-Id: org-a" -H "X-SAG-User-Id: user-1" -H "X-SAG-Grants: $GRANTS_B64" \
+    -F "folder=kb-finance" -F "path=2026/q1.md" -F "overwrite=true" -F "file=@./q1.md"
+  ```
+
+Response example:
+
+```json
+{
+  "path": "kb-finance/2026/q1.md",
+  "root": "kb-finance",
+  "size": 12480,
+  "overwritten": false,
+  "index_queued": true
+}
+```
+
+### Full indexing, incremental indexing & status
+
+- **`POST /v1/index/full`** (`write`): body `{"paths":["kb-finance"],"verify":true}` (omit `paths` to scan all writable roots in the org); returns `202`:
+  ```json
+  { "mode": "full", "verify": true, "queued_roots": ["kb-finance"] }
+  ```
+- **`POST /v1/index/incremental`** (`write`): body `{"paths":["kb-finance/2026/q1.md"],"force_reindex":false}` to queue incremental updates (`force_reindex: true` forces reindexing of the file); returns `202`:
+  ```json
+  { "mode": "incremental", "force_reindex": false, "queued_paths": ["kb-finance/2026/q1.md"] }
+  ```
+- **`GET /v1/index/status`** (`read`): optional `path` query parameter; returns indexing status and indexed file counts within the user's authorized scope:
+  ```json
+  {
+    "roots": [
+      { "path": "kb-finance", "status": "ready", "indexed_files": 12, "error": null }
+    ]
+  }
+  ```
+
+### Scoped Q&A & tenant-isolated conversations
+
+<ApiEndpoint method="POST" path="/v1/ask" />
+
+Requires `read` permission on the target paths and an answer model configured on the server (**Settings → Models** in desktop or web UI). Request body:
+
+```json
+{
+  "question": "Summarize the 2026 Q1 report highlights",
+  "paths": ["kb-finance"],
+  "exclude": [],
+  "conversation_id": "optional existing conversation ID for follow-up turns",
+  "stream": false
+}
+```
+
+- **Synchronous mode (`stream: false`)**: returns `200 application/json`:
+  ```json
+  {
+    "request_id": "550e8400-e29b-41d4-a716-446655440000",
+    "conversation_id": "conv-...",
+    "answer": "According to the Q1 report...[1]",
+    "reasoning": "...",
+    "evidence": [
+      { "path": "kb-finance/2026/q1.md", "title": "q1.md", "snippet": "..." }
+    ],
+    "elapsed_ms": 2340
+  }
+  ```
+- **Streaming mode (`stream: true`)**: returns `200 text/event-stream` emitting SSE events in order (automatically cancelled if the client disconnects or the key is revoked):
+  - `event: stage` — stage progress, e.g. `{"stage":"searching","count":1}`
+  - `event: tool` — tool invocation record
+  - `event: evidence` — retrieved citation items `{"items":[...]}`
+  - `event: reasoning` — reasoning delta `{"delta":"..."}`
+  - `event: delta` — answer text delta `{"delta":"...","replace":false}`
+  - `event: done` — final result payload (same shape as synchronous JSON)
+  - `event: error` — error payload `{"code":"...","message":"..."}`
+
+Conversation history endpoints (strictly isolated by `(org_id, user_id)`):
+
+- `GET /v1/conversations`: lists the user's latest 100 conversations `{"conversations":[{"id","title","updated","message_count"}]}`.
+- `GET /v1/conversations/{id}`: returns full messages and evidence `{"id","title","updated","messages":[...]}`.
+- `DELETE /v1/conversations/{id}`: deletes the user's conversation and returns `{"deleted":"<id>"}`.
+
+### Common multi-tenant error codes
+
+| HTTP Status | Error Code (`error.code`) | Description |
+| --- | --- | --- |
+| `400` | `invalid_request` | Missing or invalid `X-SAG-Org-Id` / `X-SAG-User-Id` / `X-SAG-Grants`, or malformed request body |
+| `401` | `unauthorized` | Invalid or revoked API key, or invalid/expired JWT |
+| `403` | `path_not_allowed` | Missing required `read` / `write` permission on the target path, or path escapes org sandbox |
+| `403` | `scope_unavailable` | Current user has no indexed authorized directory yet |
+| `404` | `not_found` / `conversation_not_found` | Directory, file, or conversation not found (or belongs to another org/user) |
+| `409` | `file_exists` | Upload target file already exists and `overwrite=false` |
+| `413` | `upload_too_large` | Uploaded file exceeds the 512 MB limit |
+| `502` | `ask_failed` | Upstream answer model invocation failed |
+| `503` | `model_unconfigured` | Answer model or answer model API key is not configured on the server |

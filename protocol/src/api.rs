@@ -9,6 +9,7 @@ pub enum ApiScope {
     Folders {
         paths: Vec<String>,
     },
+    TenantService,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,6 +50,9 @@ pub enum ApiAction {
     CreateScopedKey {
         name: String,
         paths: Vec<String>,
+    },
+    CreateTenantKey {
+        name: String,
     },
     UpdateKeyScope {
         id: String,

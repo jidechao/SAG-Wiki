@@ -47,21 +47,26 @@ pub enum KeyCommand {
         #[arg(long)]
         name: String,
         /// 允许访问的完整目录路径，可重复传入；省略时保持全库权限。
-        #[arg(long = "path", conflicts_with = "all")]
+        #[arg(long = "path", conflicts_with_all = ["all", "tenant_service"])]
         paths: Vec<String>,
         /// 显式允许访问全部知识库，包括以后新增的目录。
-        #[arg(long, conflicts_with = "paths")]
+        #[arg(long, conflicts_with_all = ["paths", "tenant_service"])]
         all: bool,
+        /// 创建多组织/多用户后端服务密钥（需携带租户上下文或签名 JWT）。
+        #[arg(long, conflicts_with_all = ["paths", "all"])]
+        tenant_service: bool,
         #[arg(long)]
         json: bool,
     },
     /// 修改指定 Key 的目录范围，并取消该 Key 的在途请求。
     SetScope {
         id: String,
-        #[arg(long = "path", required_unless_present = "all", conflicts_with = "all")]
+        #[arg(long = "path", required_unless_present_any = ["all", "tenant_service"], conflicts_with_all = ["all", "tenant_service"])]
         paths: Vec<String>,
-        #[arg(long, conflicts_with = "paths")]
+        #[arg(long, conflicts_with_all = ["paths", "tenant_service"])]
         all: bool,
+        #[arg(long, conflicts_with_all = ["paths", "all"])]
+        tenant_service: bool,
         #[arg(long)]
         json: bool,
     },
@@ -131,8 +136,14 @@ async fn call(client: &sag_client::Client, action: ApiAction) -> Result<Value> {
     }
 }
 
-fn key_scope(paths: &[String]) -> ApiScope {
-    if paths.is_empty() { ApiScope::All } else { ApiScope::Folders { paths: paths.to_vec() } }
+fn key_scope(paths: &[String], tenant_service: bool) -> ApiScope {
+    if tenant_service {
+        ApiScope::TenantService
+    } else if paths.is_empty() {
+        ApiScope::All
+    } else {
+        ApiScope::Folders { paths: paths.to_vec() }
+    }
 }
 
 fn mcp_addresses(status: &Value) -> (String, Vec<String>) {
@@ -175,15 +186,17 @@ pub fn run(command: &ApiCommand) -> Result<()> {
         ApiCommand::Web { action: WebCommand::ExternalUrl { url, .. } } => ApiAction::WebSetExternalUrl { url: url.clone() },
         ApiCommand::Status { .. } => ApiAction::Status,
         ApiCommand::Key {
-            action: KeyCommand::Create { name, paths, .. },
-        } => if paths.is_empty() {
+            action: KeyCommand::Create { name, paths, tenant_service, .. },
+        } => if *tenant_service {
+            ApiAction::CreateTenantKey { name: name.clone() }
+        } else if paths.is_empty() {
             ApiAction::CreateKey { name: name.clone() }
         } else {
             ApiAction::CreateScopedKey { name: name.clone(), paths: paths.clone() }
         },
         ApiCommand::Key {
-            action: KeyCommand::SetScope { id, paths, .. },
-        } => ApiAction::UpdateKeyScope { id: id.clone(), scope: key_scope(paths) },
+            action: KeyCommand::SetScope { id, paths, tenant_service, .. },
+        } => ApiAction::UpdateKeyScope { id: id.clone(), scope: key_scope(paths, *tenant_service) },
         ApiCommand::Key {
             action: KeyCommand::List { .. },
         } => ApiAction::ListKeys,
@@ -266,7 +279,11 @@ pub fn run(command: &ApiCommand) -> Result<()> {
                     key["id"].as_str().unwrap(),
                     key["name"].as_str().unwrap(),
                     key["prefix"].as_str().unwrap(),
-                    if key["scope"]["type"] == "folders" { key["scope"]["paths"].as_array().unwrap().iter().map(|path| path.as_str().unwrap()).collect::<Vec<_>>().join("; ") } else { "全部知识库".into() }
+                    match key["scope"]["type"].as_str() {
+                        Some("folders") => key["scope"]["paths"].as_array().unwrap().iter().map(|path| path.as_str().unwrap()).collect::<Vec<_>>().join("; "),
+                        Some("tenant_service") => "租户服务密钥".into(),
+                        _ => "全部知识库".into(),
+                    }
                 )
             }
         }

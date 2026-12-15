@@ -12,11 +12,13 @@
  import ApiKeyScope from './ApiKeyScope.svelte';
  export let pending=false;
  type Status={enabled:boolean;running:boolean;web_enabled:boolean;web_running:boolean;web_access_code_required?:boolean;host:string;port:number;local_url:string;lan_urls:string[];key_count:number;autostart:boolean;last_error:string|null};
- type Scope={type:'all'}|{type:'folders';paths:string[]};
+ type Scope={type:'all'}|{type:'folders';paths:string[]}|{type:'tenant_service'};
  type Key={id:string;name:string;prefix:string;created_at:number;copyable:boolean;scope?:Scope};
  let scopeMode='all',scopePaths:string[]=[],editing:Key|null=null;
  let choosingMcp:{url:string;target:string}|null=null;
- const keyScope=(key:Key)=>key.scope?.type==='folders'?key.scope.paths.join(' · '):$t('全部知识库');
+ const keyScope=(key:Key)=>key.scope?.type==='folders'?key.scope.paths.join(' · '):key.scope?.type==='tenant_service'?$t('多租户服务'):$t('全部知识库');
+ const isMcpKey=(key:Key)=>key.copyable&&key.scope?.type!=='tenant_service';
+ const isMcpKeyPrompt=(value:string)=>value==='请先创建 API Key'||value==='请先创建普通或指定文件夹 API Key';
  let apiEnabled=false,webEnabled=false,autostartEnabled=false,copied='';
  let webAccessCodeRequired=true;
  let rotating=false;
@@ -71,9 +73,9 @@
  }catch(e){if(creating)dialogError=String(e);else error=String(e);}}
  async function copyCredential(source:{id:string}|{url:string;target:string;id?:string}){
   error='';notice='';copied='';clearTimeout(copyTimer);
-  if('url' in source&&!keys.some(key=>key.copyable)){error='请先创建 API Key';return;}
+  const available=keys.filter(isMcpKey);
+  if('url' in source&&!available.length){error=keys.some(key=>key.copyable)?'请先创建普通或指定文件夹 API Key':'请先创建 API Key';return;}
   if('url' in source&&!source.id){
-   const available=keys.filter(key=>key.copyable);
    if(available.length>1){choosingMcp=source;return;}
    source={...source,id:available[0].id};
   }
@@ -84,13 +86,16 @@
  async function create(){
   if(scopeMode==='folders'&&!scopePaths.length){dialogError='请选择至少一个文件夹';return;}
   pending=true;dialogError='';
-  try{created=await call<{key:string}>(scopeMode==='folders'?{action:'create_scoped_key',name:keyName.trim(),paths:scopePaths}:{action:'create_key',name:keyName.trim()});await refresh();}catch(e){dialogError=String(e);}finally{pending=false;}
+  try{
+   const action=scopeMode==='folders'?{action:'create_scoped_key',name:keyName.trim(),paths:scopePaths}:scopeMode==='tenant_service'?{action:'create_tenant_key',name:keyName.trim()}:{action:'create_key',name:keyName.trim()};
+   created=await call<{key:string}>(action);await refresh();
+  }catch(e){dialogError=String(e);}finally{pending=false;}
  }
  async function revoke(){
   if(!revoking)return;pending=true;dialogError='';
   try{await call({action:'revoke_key',id:revoking.id});revoking=null;await refresh();}catch(e){dialogError=String(e);}finally{pending=false;}
  }
- function scopeValue():Scope{return scopeMode==='all'?{type:'all'}:{type:'folders',paths:scopePaths};}
+ function scopeValue():Scope{return scopeMode==='all'?{type:'all'}:scopeMode==='tenant_service'?{type:'tenant_service'}:{type:'folders',paths:scopePaths};}
  function editScope(key:Key){editing=key;scopeMode=key.scope?.type??'all';scopePaths=key.scope?.type==='folders'?[...key.scope.paths]:[];dialogError='';}
  async function saveScope(){
   if(!editing)return;
@@ -137,7 +142,7 @@
    {@const address = `${url}/mcp`}
    <div class="api-address"><span>{$t('局域网 MCP')}</span><code>{address}</code><Button.Root type="button" class="icon-button" aria-label={$t('复制局域网 MCP 配置')} title={$t('复制局域网 MCP 配置')} onclick={()=>copyCredential({url:address,target:address})}>{@html icon(copied===address?'check':'copy')}</Button.Root></div>
   {/each}
-  {#if error==='请先创建 API Key'}<p class="form-error api-key-prompt" role="alert">{$t(error)}</p>{/if}
+  {#if isMcpKeyPrompt(error)}<p class="form-error api-key-prompt" role="alert">{$t(error)}</p>{/if}
   {/if}
   <details class="api-example"><summary>{@html icon('chevron')}{$t('调用示例')}</summary><pre><code>{example}</code></pre><Button.Root type="button" class="outline" onclick={()=>copy(example,'example')}>{copied==='example'?$t('已复制'):$t('复制示例')}</Button.Root></details>
  </section>
@@ -161,7 +166,7 @@
   {:else}<p class="settings-help api-key-empty">{$t('没有有效 Key，请求将返回未授权（401）。')}</p>{/if}
  </section>
  {/if}
- {#if error&&error!=='请先创建 API Key'}<p class="form-error" role="alert">{$t(error)}</p>{/if}
+ {#if error&&!isMcpKeyPrompt(error)}<p class="form-error" role="alert">{$t(error)}</p>{/if}
  {#if notice}<p class="settings-status" role="status">{notice}</p>{/if}
 </div>
 
@@ -185,7 +190,7 @@
  <div class="dialog-footer"><Button.Root type="button" disabled={pending} onclick={()=>editing=null}>{$t('取消')}</Button.Root><Button.Root type="button" class="primary" disabled={pending} onclick={saveScope}>{$t('保存访问范围')}</Button.Root></div>
 </Modal>{/if}
 {#if choosingMcp}<Modal label={$t('选择 API Key')} onClose={()=>choosingMcp=null}>
- <div class="dialog-head"><h2>{$t('选择 API Key')}</h2></div><div class="dialog-body"><p class="settings-help">{$t('选择此项目使用的 Key，复制的 MCP 配置只使用该 Key 的访问范围。')}</p>{#each keys.filter(key=>key.copyable) as key}<Button.Root type="button" class="api-mcp-key" aria-label={$t('使用 {value0} 复制 MCP 配置',{value0:key.name})} onclick={()=>copyCredential({...choosingMcp!,id:key.id})}><strong>{key.name}</strong><small>{keyScope(key)}</small></Button.Root>{/each}{#if dialogError}<p class="form-error" role="alert">{$t(dialogError)}</p>{/if}</div>
+ <div class="dialog-head"><h2>{$t('选择 API Key')}</h2></div><div class="dialog-body"><p class="settings-help">{$t('选择此项目使用的 Key，复制的 MCP 配置只使用该 Key 的访问范围。')}</p>{#each keys.filter(isMcpKey) as key}<Button.Root type="button" class="api-mcp-key" aria-label={$t('使用 {value0} 复制 MCP 配置',{value0:key.name})} onclick={()=>copyCredential({...choosingMcp!,id:key.id})}><strong>{key.name}</strong><small>{keyScope(key)}</small></Button.Root>{/each}{#if dialogError}<p class="form-error" role="alert">{$t(dialogError)}</p>{/if}</div>
  <div class="dialog-footer"><Button.Root type="button" onclick={()=>choosingMcp=null}>{$t('取消')}</Button.Root></div>
 </Modal>{/if}
 {#if revoking}<Modal label={$t('撤销 Key')} onClose={()=>{if(!pending)revoking=null;}}>

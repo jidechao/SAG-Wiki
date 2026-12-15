@@ -7,7 +7,7 @@ description: "开启搜索服务，连接本机与局域网程序。"
 
 Linux（Ubuntu 24.04、Debian 12，x86_64 / ARM64）只需安装独立 CLI，即可运行 HTTP API，无需桌面端或图形界面。API 与桌面端、CLI 共用知识库、索引和决策模型配置。默认允许本机和局域网连接。
 
-API 提供搜索、文件夹浏览和服务状态查询。检索结果按原文片段返回，不生成问答或总结。具体参数、响应和错误码见 [API 文档](/zh/docs/api)。
+标准 API 提供搜索、文件夹浏览和服务状态查询，检索结果按原文片段返回；启用**多组织与多用户后端模式（Tenant Service）**后，还支持按租户沙箱隔离的动态建目录、流式文件上传、全量/增量索引、检索、同步/SSE 流式问答与多轮会话管理。具体参数、响应和错误码见 [API 文档](/zh/docs/api)。
 
 通过 MCP 客户端接入知识库，请阅读 [MCP 说明](/zh/docs/mcp-guide)。
 
@@ -92,8 +92,9 @@ curl --fail-with-body --get \
 | `sag api stop` | 关闭 API，取消 API 搜索，保留共享后台 |
 | `sag api status` | 查看运行状态及本机和局域网的 API、MCP 地址 |
 | `sag api mcp config` | 导出含地址和 Key 的配置，选项见 [MCP 说明](/zh/docs/mcp-guide) |
-| `sag api key create --name NAME` | 创建并显示完整 Key |
-| `sag api key list` | 查看 Key 名称、ID 和部分标识 |
+| `sag api key create --name NAME` | 创建并显示完整 Key（可加 `--path` 限目录或 `--tenant-service` 建多租户 Key） |
+| `sag api key set-scope KEY_ID ...` | 修改 Key 范围（`--all`、`--path` 或 `--tenant-service`） |
+| `sag api key list` | 查看 Key 名称、ID、范围类型和部分标识 |
 | `sag api key revoke KEY_ID` | 撤销 Key，取消该 Key 的搜索 |
 | `sag api autostart enable` | 开启平台自启机制 |
 | `sag api autostart disable` | 关闭平台自启机制 |
@@ -135,3 +136,96 @@ sag api mcp config --key-id KEY_ID
 该授权不改变桌面端、本机管理 CLI 或独立网页访问码的权限。网页访问码不是项目 Key。
 
 授权按所选目录路径生效，目录内后续更新的资料继续可访问。受限搜索使用本次请求开始时允许的索引文件，新文件在下次搜索时纳入。
+
+## 多组织与多用户后端接入
+
+如果你希望把 SAG-Wiki 作为业务系统的内部知识库引擎，由业务后端统一管理组织、用户和文件夹权限，可按以下步骤启动、集成和调用。
+
+### 集成架构与安全边界
+
+- **调用链路**：`业务前端 → 业务后端（鉴权并计算目录权限）→ SAG-Wiki HTTP API`
+- **密钥安全**：租户服务密钥（Tenant Service Key）仅保存在业务后端，**切勿直接下发给浏览器或客户端**。
+- **物理与逻辑隔离**：各组织文件统一收口在 `<data_dir>/tenants/<org_id>/` 下，接口入参和返回均使用组织内逻辑路径（如 `kb-finance/2026/q1.md`），不暴露宿主机绝对路径；问答会话按 `(org_id, user_id)` 严格隔离。
+
+### 1. 启动服务与配置模型
+
+```sh
+# 可选：指定独立数据目录（用于区分开发/测试/生产环境）
+export SAG_DATA_DIR="/var/lib/sag-wiki"
+
+# 1) 配置深入检索模型（Jev，可选；fast 模式无需配置）
+sag config
+
+# 2) 创建租户服务密钥（也可在网页端「设置 → 远程服务 → 创建 Key」选择「多租户服务」）
+sag api key create --name "业务后端" --tenant-service
+
+# 3) 启动 HTTP API（如需修改监听地址/端口，需先运行 sag api stop 和 sag api web stop）
+sag api start --host 127.0.0.1 --port 24681
+```
+
+如果需要使用 **`POST /v1/ask` 问答接口**，还需在服务端配置**问答模型**（`sag config` 仅配置深入检索用的 Jev 模型）：
+
+```sh
+# 开启管理网页并获取访问码
+sag api web start
+sag api web code
+```
+
+在浏览器打开管理网页（如 `http://127.0.0.1:24681`），输入访问码登录，在 **设置 → 模型** 中配置问答模型（URL、Model 与 API Key）后保存即可生效。在管理端左侧文件树中，租户目录会按 `组织ID / 知识库名`（如 `org-a / kb-finance`）展示，便于管理员排查索引状态。
+
+### 2. 业务后端鉴权集成
+
+业务后端每次代表某个用户请求 SAG-Wiki 时，可通过以下两种方式之一传递租户上下文：
+
+- **方式 A：Service Key + 请求头（内网直连推荐）**
+  - `Authorization: Bearer <TENANT_SERVICE_KEY>`
+  - `X-SAG-Org-Id`：组织 ID（如 `org-a`）
+  - `X-SAG-User-Id`：用户 ID（如 `user-1`）
+  - `X-SAG-Grants`：用户本次请求允许访问的目录权限数组，例如 `[{"path":"kb-finance","permission":"write"},{"path":"kb-shared","permission":"read"}]`。**推荐先做 Base64URL（或标准 Base64）编码后再放入请求头**，避免命令行或反向代理对 JSON 引号进行转义。
+- **方式 B：HS256 签名 JWT（适合跨网关或无明文头透传场景）**
+  - 使用 `<TENANT_SERVICE_KEY>` 作为 HMAC-SHA256 密钥签发 JWT，放入 `Authorization: Bearer <JWT>`，Payload 包含 `org_id`、`user_id`、`grants`、`exp`（秒级 Unix 时间戳）。
+
+### 3. 端到端使用流程
+
+以 `org-a` 的 `user-1` 为例（拥有 `kb-finance` 的 `write` 权限与 `kb-shared` 的 `read` 权限）：
+
+```sh
+export SAG_API_URL='http://127.0.0.1:24681'
+export SAG_TENANT_KEY='<TENANT_SERVICE_KEY>'
+# 对 grants JSON 做 Base64 编码，避免引号转义问题
+export GRANTS_B64=$(printf '%s' '[{"path":"kb-finance","permission":"write"},{"path":"kb-shared","permission":"read"}]' | base64 | tr -d '\n')
+
+# 1) 动态创建知识库目录（首个顶级目录会自动加入索引与文件监听）
+curl --fail-with-body -X POST "$SAG_API_URL/v1/folders" \
+  -H "Authorization: Bearer $SAG_TENANT_KEY" \
+  -H "X-SAG-Org-Id: org-a" -H "X-SAG-User-Id: user-1" -H "X-SAG-Grants: $GRANTS_B64" \
+  -H "Content-Type: application/json" \
+  -d '{"path":"kb-finance/2026"}'
+
+# 2) 上传文件（落盘后自动触发增量索引；同时支持 multipart/form-data 与 application/octet-stream）
+curl --fail-with-body -X POST "$SAG_API_URL/v1/files/upload" \
+  -H "Authorization: Bearer $SAG_TENANT_KEY" \
+  -H "X-SAG-Org-Id: org-a" -H "X-SAG-User-Id: user-1" -H "X-SAG-Grants: $GRANTS_B64" \
+  -F "folder=kb-finance" -F "path=2026/q1.md" -F "overwrite=true" -F "file=@./q1.md"
+
+# 3) 查询索引状态（确认已索引文件数与状态为 ready）
+curl --fail-with-body "$SAG_API_URL/v1/index/status?path=kb-finance" \
+  -H "Authorization: Bearer $SAG_TENANT_KEY" \
+  -H "X-SAG-Org-Id: org-a" -H "X-SAG-User-Id: user-1" -H "X-SAG-Grants: $GRANTS_B64"
+
+# 4) 范围受限检索（paths 传逻辑路径，返回结果也只含逻辑路径）
+curl --fail-with-body -X POST "$SAG_API_URL/v1/search" \
+  -H "Authorization: Bearer $SAG_TENANT_KEY" \
+  -H "X-SAG-Org-Id: org-a" -H "X-SAG-User-Id: user-1" -H "X-SAG-Grants: $GRANTS_B64" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"Q1 营收情况","mode":"fast","paths":["kb-finance"],"limit":10}'
+
+# 5) 范围受限问答（stream: false 返回同步 JSON；stream: true 返回 SSE 流）
+curl --fail-with-body -X POST "$SAG_API_URL/v1/ask" \
+  -H "Authorization: Bearer $SAG_TENANT_KEY" \
+  -H "X-SAG-Org-Id: org-a" -H "X-SAG-User-Id: user-1" -H "X-SAG-Grants: $GRANTS_B64" \
+  -H "Content-Type: application/json" \
+  -d '{"question":"总结 Q1 报告要点","paths":["kb-finance"],"stream":false}'
+```
+
+完整的请求参数、响应结构、SSE 事件格式与错误码说明见 [API 文档](/zh/docs/api#多组织与多用户后端模式tenant-service)。

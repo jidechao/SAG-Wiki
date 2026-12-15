@@ -64,6 +64,17 @@ export function displayPath(path:string):string{
  return path.replace(/^\\\\\?\\([A-Za-z]:\\)/,'$1');
 }
 
+// Format tenant roots (".../tenants/<org_id>/<kb>") as "<org_id> / <kb>" so admins can tell organizations apart.
+export function displayRootName(root:{path:string;name?:string}):string{
+ const fallback=root.name||basename(root.path);
+ const parts=displayPath(root.path).split(/[\\/]/).filter(Boolean);
+ const idx=parts.lastIndexOf('tenants');
+ if(idx>=0&&idx+2===parts.length-1){
+  return `${parts[idx+1]} / ${parts[idx+2]}`;
+ }
+ return fallback;
+}
+
 // Name to show for a result: converted files keep their original name ("a.pdf", not "a.pdf.md").
 export function sourceName(candidate:Pick<Candidate,'path'|'title'|'source_path'>):string{
  if(candidate.source_path)return basename(candidate.source_path);
@@ -78,7 +89,7 @@ export function sourceFolder(path:string,roots:{path:string;name:string}[],sourc
  const root=roots.filter(root=>inside(folder,root.path)).sort((a,b)=>b.path.length-a.path.length)[0];
  if(!root)return displayPath(folder);
  const rest=folder.slice(root.path.replace(/[\\/]$/,'').length).split(/[\\/]/).filter(Boolean);
- return [root.name||basename(root.path),...rest].join(' / ');
+ return [displayRootName(root),...rest].join(' / ');
 }
 
 // Associate the renderer's actual citations with their result files.

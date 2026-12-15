@@ -2,6 +2,7 @@
  import {onMount} from 'svelte';
  import {Button} from 'bits-ui';
  import {api} from '../lib/api';
+ import {displayRootName} from '../lib/domain';
  import {t} from '../lib/i18n';
  import type {Root,Entry} from '../lib/types';
  export let mode='all';
@@ -12,7 +13,7 @@
  async function browse(path:string,back=false){
   loading=true;error='';
   try{
-   if(!path){roots=await api<Root[]>('list_roots')??[];items=roots;parents=[];}
+   if(!path){roots=(await api<Root[]>('list_roots')??[]).map(root=>({...root,name:displayRootName(root)}));items=roots;parents=[];}
    else{
     const entries=await api<Entry[]>('list_entries',{path});
     items=entries.filter(entry=>entry.directory&&!entry.symlink&&entry.name!=='.sag-converted');
@@ -27,7 +28,12 @@
  <legend>{$t('访问范围')}</legend>
  <label><input type="radio" name="api-key-scope" value="all" bind:group={mode}/><span>{$t('全部知识库')}</span></label>
  <label><input type="radio" name="api-key-scope" value="folders" bind:group={mode}/><span>{$t('指定文件夹')}</span></label>
- <p class="settings-help">{$t('全部知识库包含以后新增的目录；指定文件夹仅允许访问所选目录及其子目录。')}</p>
+ <label><input type="radio" name="api-key-scope" value="tenant_service" bind:group={mode}/><span>{$t('多租户服务')}</span></label>
+ {#if mode==='tenant_service'}
+  <p class="settings-help">{$t('由业务后端通过请求头或 JWT 声明每次请求的组织、用户与目录权限，支持动态建目录、上传文件、索引与问答接口。')}</p>
+ {:else}
+  <p class="settings-help">{$t('全部知识库包含以后新增的目录；指定文件夹仅允许访问所选目录及其子目录。')}</p>
+ {/if}
  {#if mode==='folders'}
   <div class="scope-browser" aria-busy={loading}>
    <div class="scope-navigation"><Button.Root type="button" class="outline" disabled={disabled||loading||!current} onclick={()=>browse(parents.at(-1)??'',true)}>{$t('返回上层')}</Button.Root><span title={current}>{current||$t('已加入知识库的文件夹')}</span></div>

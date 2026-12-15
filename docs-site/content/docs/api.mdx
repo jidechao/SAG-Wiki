@@ -227,3 +227,162 @@ HTTP MCP `search`（fast/deep）及 `/v1/search` 支持 `exclude` 数组：`{"qu
 启用排除规则后，本次搜索只使用筛选时允许的文件，新文件在下次搜索时纳入。
 
 指定目录的授权在检索和决策模型评分前生效，fast/deep 与 MCP 使用相同限制。PDF、Office 等转换文档继承原文件所在目录的权限，无需授权转换存储目录。受限 Key 的授权目录失效时返回错误，不会回退为全库搜索。
+
+## 多组织与多用户后端模式（Tenant Service）
+
+使用 `sag api key create --name "业务后端" --tenant-service` 或在桌面端/网页端「设置 → 远程服务 → API Key」中选择「多租户服务」签发的**租户服务密钥**支持无状态多租户调用。业务后端通过以下两种方式之一传递租户与目录授权上下文：
+
+1. **Service Key + 请求头**：
+   - `Authorization: Bearer <TENANT_SERVICE_KEY>`
+   - `X-SAG-Org-Id`：组织标识（1–64 位字母、数字、`_`、`-`）
+   - `X-SAG-User-Id`：用户标识（1–128 位字母、数字及 `_` `-` `.` `@`）
+   - `X-SAG-Grants`：推荐传 Base64URL（或标准 Base64）编码的 JSON 数组，也兼容直接传 JSON 字符串，例如 `[{"path":"kb-finance","permission":"write"},{"path":"kb-shared","permission":"read"}]`；`permission` 为 `read` 或 `write`（`write` 自动包含 `read`），`path` 为组织内逻辑路径（`*` 表示该组织全部知识库）。
+2. **HS256 签名 JWT**：
+   - 使用租户服务密钥作为 HMAC-SHA256 密钥签发 JWT，放在 `Authorization: Bearer <JWT>`，Payload 示例：
+
+```json
+{
+  "org_id": "org-a",
+  "user_id": "user-1",
+  "grants": [
+    { "path": "kb-finance", "permission": "write" },
+    { "path": "kb-shared", "permission": "read" }
+  ],
+  "exp": 1800000000
+}
+```
+
+租户模式下，文件统一隔离在 `<data_dir>/tenants/<org_id>/` 下，接口入参和返回均使用组织内逻辑路径（如 `kb-finance/2026/report.md`），不暴露宿主机绝对路径。
+
+### 动态创建文件夹
+
+<ApiEndpoint method="POST" path="/v1/folders" />
+
+需要目标路径的 `write` 权限。创建组织下首个顶级知识库目录时自动加入索引和文件监听；目录已存在时幂等返回 `200`，新创建返回 `201`。
+
+请求体：
+
+```json
+{ "path": "kb-finance/2026/q1" }
+```
+
+响应示例：
+
+```json
+{
+  "path": "kb-finance/2026/q1",
+  "root": "kb-finance",
+  "created": true
+}
+```
+
+### 流式导入文件
+
+<ApiEndpoint method="POST" path="/v1/files/upload" />
+
+需要目标目录的 `write` 权限，单文件上限 **512 MB**，原子落盘后自动触发增量索引，返回 `201`。若目标文件已存在且 `overwrite=false`（默认），返回 `409 file_exists`。同时兼容两种上传协议：
+
+- **`Content-Type: application/octet-stream`**：通过查询参数传 `folder`、`path`、`overwrite=false|true`，请求体为原始文件流：
+  ```sh
+  curl -X POST "$SAG_API_URL/v1/files/upload?folder=kb-finance&path=2026/q1.md&overwrite=true" \
+    -H "Authorization: Bearer $SAG_TENANT_KEY" \
+    -H "X-SAG-Org-Id: org-a" -H "X-SAG-User-Id: user-1" -H "X-SAG-Grants: $GRANTS_B64" \
+    -H "Content-Type: application/octet-stream" \
+    --data-binary "@./q1.md"
+  ```
+- **`Content-Type: multipart/form-data`**：通过表单字段传 `folder`、`path`（省略时取上传文件名）、`overwrite` 与 `file`：
+  ```sh
+  curl -X POST "$SAG_API_URL/v1/files/upload" \
+    -H "Authorization: Bearer $SAG_TENANT_KEY" \
+    -H "X-SAG-Org-Id: org-a" -H "X-SAG-User-Id: user-1" -H "X-SAG-Grants: $GRANTS_B64" \
+    -F "folder=kb-finance" -F "path=2026/q1.md" -F "overwrite=true" -F "file=@./q1.md"
+  ```
+
+响应示例：
+
+```json
+{
+  "path": "kb-finance/2026/q1.md",
+  "root": "kb-finance",
+  "size": 12480,
+  "overwritten": false,
+  "index_queued": true
+}
+```
+
+### 全量索引、增量索引与状态
+
+- **`POST /v1/index/full`**（`write`）：请求体 `{"paths":["kb-finance"],"verify":true}`，省略 `paths` 时扫描当前用户有写权限的全部组织知识库根目录，返回 `202`：
+  ```json
+  { "mode": "full", "verify": true, "queued_roots": ["kb-finance"] }
+  ```
+- **`POST /v1/index/incremental`**（`write`）：请求体 `{"paths":["kb-finance/2026/q1.md"],"force_reindex":false}`，触发指定文件或目录的增量更新（`force_reindex: true` 时强制重建文件索引），返回 `202`：
+  ```json
+  { "mode": "incremental", "force_reindex": false, "queued_paths": ["kb-finance/2026/q1.md"] }
+  ```
+- **`GET /v1/index/status`**（`read`）：可选查询参数 `path`，返回授权目录下各知识库的索引状态与已索引文件数：
+  ```json
+  {
+    "roots": [
+      { "path": "kb-finance", "status": "ready", "indexed_files": 12, "error": null }
+    ]
+  }
+  ```
+
+### 范围受限问答与会话隔离
+
+<ApiEndpoint method="POST" path="/v1/ask" />
+
+需要目标路径的 `read` 权限，并要求服务端已通过桌面端或网页端（**设置 → 模型**）配置好问答模型。请求体：
+
+```json
+{
+  "question": "总结 2026 Q1 报告要点",
+  "paths": ["kb-finance"],
+  "exclude": [],
+  "conversation_id": "可选，传入历史会话 ID 进行多轮追问",
+  "stream": false
+}
+```
+
+- **同步模式（`stream: false`）**：返回 `200 application/json`：
+  ```json
+  {
+    "request_id": "550e8400-e29b-41d4-a716-446655440000",
+    "conversation_id": "conv-...",
+    "answer": "根据 Q1 报告……[1]",
+    "reasoning": "...",
+    "evidence": [
+      { "path": "kb-finance/2026/q1.md", "title": "q1.md", "snippet": "..." }
+    ],
+    "elapsed_ms": 2340
+  }
+  ```
+- **流式模式（`stream: true`）**：返回 `200 text/event-stream`，按序推送以下 SSE 事件（客户端断开或 Key 撤销时自动中止生成）：
+  - `event: stage` — 阶段进度，如 `{"stage":"searching","count":1}`
+  - `event: tool` — 工具调用记录
+  - `event: evidence` — 命中的引用证据列表 `{"items":[...]}`
+  - `event: reasoning` — 推理过程增量 `{"delta":"..."}`
+  - `event: delta` — 回答正文增量 `{"delta":"...","replace":false}`
+  - `event: done` — 最终完整结果（与同步 JSON 结构一致）
+  - `event: error` — 异常中止 `{"code":"...","message":"..."}`
+
+历史会话接口（严格按 `(org_id, user_id)` 隔离）：
+
+- `GET /v1/conversations`：返回当前用户最近 100 条会话摘要 `{"conversations":[{"id","title","updated","message_count"}]}`。
+- `GET /v1/conversations/{id}`：返回指定会话的完整消息与证据列表 `{"id","title","updated","messages":[...]}`。
+- `DELETE /v1/conversations/{id}`：删除当前用户的指定会话，返回 `{"deleted":"<id>"}`。
+
+### 多租户常见错误码
+
+| HTTP 状态码 | 错误码 (`error.code`) | 说明 |
+| --- | --- | --- |
+| `400` | `invalid_request` | 缺少或非法的 `X-SAG-Org-Id` / `X-SAG-User-Id` / `X-SAG-Grants`，或请求体格式错误 |
+| `401` | `unauthorized` | API Key 无效/已撤销，或 JWT 签名错误/已过期 |
+| `403` | `path_not_allowed` | 缺少目标路径的 `read` / `write` 权限，或路径越界 |
+| `403` | `scope_unavailable` | 当前用户尚无已建立索引的授权目录 |
+| `404` | `not_found` / `conversation_not_found` | 目录、文件或会话不存在（或属于其他组织/用户） |
+| `409` | `file_exists` | 上传目标文件已存在且 `overwrite=false` |
+| `413` | `upload_too_large` | 单次上传文件超过 512 MB 上限 |
+| `502` | `ask_failed` | 上游问答模型调用失败 |
+| `503` | `model_unconfigured` | 服务端尚未配置问答模型或缺少问答模型 API Key |

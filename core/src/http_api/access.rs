@@ -15,6 +15,7 @@ pub(super) enum KeyScope {
     Folders {
         directories: Vec<DirectoryGrant>,
     },
+    TenantService,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -56,6 +57,7 @@ impl KeyScope {
     pub(super) fn create(store: &Store, scope: ApiScope) -> Result<Self> {
         match scope {
             ApiScope::All => Ok(Self::All),
+            ApiScope::TenantService => Ok(Self::TenantService),
             ApiScope::Folders { paths } => {
                 if paths.is_empty() {
                     bail!("请选择至少一个文件夹")
@@ -83,6 +85,7 @@ impl KeyScope {
     pub(super) fn public(&self) -> ApiScope {
         match self {
             Self::All => ApiScope::All,
+            Self::TenantService => ApiScope::TenantService,
             Self::Folders { directories } => ApiScope::Folders {
                 paths: directories.iter().map(|grant| grant.path.clone()).collect(),
             },
@@ -95,6 +98,9 @@ impl KeyScope {
         store: &Store,
     ) -> std::result::Result<Option<Vec<String>>, ApiError> {
         let Self::Folders { directories } = self else {
+            if matches!(self, Self::TenantService) {
+                return Err(forbidden());
+            }
             return Ok(None);
         };
         if directories.is_empty() {

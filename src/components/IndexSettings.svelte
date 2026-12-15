@@ -3,6 +3,7 @@
  import {listen} from '../lib/app-events';
  import {Button} from 'bits-ui';
  import {api} from '../lib/api';
+ import {displayRootName} from '../lib/domain';
  import {t} from '../lib/i18n';
  import {icon} from '../lib/icons';
  import type {Root,IndexStatus} from '../lib/types';
@@ -50,11 +51,11 @@
  {#if submitting||indexing||status.paused||started||failures.length||error}
  <div class="reindex-status" aria-live="polite">
   {#if status.paused}<p>{$t(finishing?'正在暂停…':'索引已暂停')}</p>{/if}
-  {#if current&&progress}<p>{$t("{value0}：已处理 {value1} / {value2} 个文件",{value0:current.name,value1:progress.count,value2:progress.total})}</p><progress aria-label={$t("索引进度")} value={progress.count} max={Math.max(1,progress.total)}></progress>
+  {#if current&&progress}<p>{$t("{value0}：已处理 {value1} / {value2} 个文件",{value0:displayRootName(current),value1:progress.count,value2:progress.total})}</p><progress aria-label={$t("索引进度")} value={progress.count} max={Math.max(1,progress.total)}></progress>
   {:else if !status.paused&&(submitting||indexing)}<p class="reindex-running"><span aria-hidden="true">{@html icon('refresh')}</span>{$t("正在检查文件…")}</p>
   {:else if !status.paused&&started}<p>{$t(failures.length?"重新索引完成，部分文件未能索引。":"重新索引完成。")}</p>{/if}
   {#if !loading&&roots.length}<p class="settings-help">{$t("已索引 {value0} 个文件",{value0:count})}</p>{/if}
-  {#each failures as root}<details class="reindex-error"><summary>{$t("查看 {value0} 的失败详情",{value0:root.name})}</summary><pre>{root.error?.split('\n').map(line=>$t(line)).join('\n')}</pre></details>{/each}
+  {#each failures as root}<details class="reindex-error"><summary>{$t("查看 {value0} 的失败详情",{value0:displayRootName(root)})}</summary><pre>{root.error?.split('\n').map(line=>$t(line)).join('\n')}</pre></details>{/each}
   {#if error}<p class="form-error" role="alert">{$t(error)}</p>{/if}
  </div>
  {/if}
