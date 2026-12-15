@@ -41,6 +41,7 @@ https://github.com/user-attachments/assets/e9c5499d-6057-4add-ac7e-f57eae381a2f
   <a href="#user-guide">User Guide</a> ·
   <a href="#agent-guide">Agent Guide</a> ·
   <a href="#linux-guide">Linux Guide</a> ·
+  <a href="#http-api">HTTP API</a> ·
   <a href="#developer-guide">Developer Guide</a> ·
   <a href="#community">Community</a>
 </p>
@@ -246,6 +247,24 @@ For access from the Linux host only, use `--host 127.0.0.1`. The default port is
 If your cloud server maps a public IP to a private IP, use `sag api web external-url http://PUBLIC_IP:PORT` to save the browser-facing address. This command leaves the web service and access code settings unchanged. See [public access](docs-site/content/docs/remote-access.en.mdx#access-via-a-public-ip-address-or-domain).
 
 To add files, run `sag add /path/to/your/folder` on the Linux host. Quick search works without a model. To stop browser access, run `sag api web stop`. See the [web service guide](docs-site/content/docs/remote-access.en.mdx#start-from-the-cli) for more details.
+
+---
+
+<a id="http-api"></a>
+
+## HTTP API & Multi-Tenant Backend
+
+SAG-Wiki exposes an HTTP API (and HTTP MCP endpoint) for local, LAN, or internal backend integration. In **Multi-tenant service** mode, your application backend manages organizations, users, and per-folder `read`/`write` grants via headers (`X-SAG-Org-Id`, `X-SAG-User-Id`, `X-SAG-Grants`) or HS256 JWT, with files sandboxed under `<data_dir>/tenants/<org_id>/`:
+
+```sh
+sag api key create --name "App Backend" --tenant-service
+sag api start --host 127.0.0.1 --port 24681
+```
+
+Supported capabilities include dynamic folder creation (`POST /v1/folders`), streaming file uploads (`POST /v1/files/upload` via `multipart/form-data` or `application/octet-stream`), full/incremental indexing (`/v1/index/*`), scoped retrieval (`POST /v1/search`), and sync/SSE Q&A with per-user conversation isolation (`POST /v1/ask`, `/v1/conversations`).
+
+- **[API Overview & Integration Guide](docs-site/content/docs/api-guide.en.mdx)** — startup, answer-model setup, backend auth, and end-to-end `curl` examples
+- **[API Reference](docs-site/content/docs/api.en.mdx)** — complete endpoint contracts, SSE events, and error codes
 
 ---
 

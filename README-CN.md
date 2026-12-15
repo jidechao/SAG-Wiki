@@ -41,6 +41,7 @@ https://github.com/user-attachments/assets/082b64d1-a9d1-4697-a0e4-3ba24397da94
   <a href="#user-guide">用户指南</a> ·
   <a href="#agent-guide">Agent 指南</a> ·
   <a href="#linux-guide">Linux 指南</a> ·
+  <a href="#http-api">HTTP API</a> ·
   <a href="#developer-guide">开发者指南</a> ·
   <a href="#community">社区交流</a>
 </p>
@@ -246,6 +247,24 @@ sag api status
 云服务器的公网 IP 若映射到内网 IP，可用 `sag api web external-url http://公网IP:端口` 保存浏览器访问的地址。此命令不启动网页服务，也不改变访问码设置。详见[公网访问说明](docs-site/content/docs/remote-access.mdx#通过公网-ip-或域名访问)。
 
 在 Linux 主机上运行 `sag add /你的/文件夹路径` 可添加文件夹。快速搜索无需配置模型。运行 `sag api web stop` 可关闭网页访问。详见[网页服务指南](docs-site/content/docs/remote-access.mdx#通过-cli-开启)。
+
+---
+
+<a id="http-api"></a>
+
+## HTTP API 与多租户后端
+
+SAG-Wiki 提供 HTTP API（及 HTTP MCP 接口），可供本机、局域网或业务后端服务集成。启用**多租户服务（Tenant Service）**模式后，业务后端可通过请求头（`X-SAG-Org-Id`、`X-SAG-User-Id`、`X-SAG-Grants`）或 HS256 JWT 动态传递组织、用户与目录 `read`/`write` 权限，租户文件自动隔离在 `<data_dir>/tenants/<org_id>/` 下：
+
+```sh
+sag api key create --name "业务后端" --tenant-service
+sag api start --host 127.0.0.1 --port 24681
+```
+
+支持动态创建文件夹（`POST /v1/folders`）、流式文件上传（`POST /v1/files/upload`，兼容 `multipart/form-data` 与 `application/octet-stream`）、全量/增量索引（`/v1/index/*`）、范围受限检索（`POST /v1/search`）以及同步/SSE 流式问答与会话隔离（`POST /v1/ask`、`/v1/conversations`）。
+
+- **[API 说明与多租户接入指南](docs-site/content/docs/api-guide.mdx)** — 服务启动、问答模型配置、后端鉴权集成与端到端 `curl` 示例
+- **[API 接口参考文档](docs-site/content/docs/api.mdx)** — 完整接口参数、响应结构、SSE 事件格式与错误码
 
 ---
 
