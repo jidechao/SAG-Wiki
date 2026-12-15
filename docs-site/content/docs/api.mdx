@@ -353,7 +353,15 @@ HTTP MCP `search`（fast/deep）及 `/v1/search` 支持 `exclude` 数组：`{"qu
     "answer": "根据 Q1 报告……[1]",
     "reasoning": "...",
     "evidence": [
-      { "path": "kb-finance/2026/q1.md", "title": "q1.md", "snippet": "..." }
+      {
+        "id": 1,
+        "path": "kb-finance/2026/q1.md",
+        "heading": "一、核心结论",
+        "start_line": 12,
+        "end_line": 28,
+        "content": "命中的原文片段内容...",
+        "score": 0.92
+      }
     ],
     "elapsed_ms": 2340
   }
